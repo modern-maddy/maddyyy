@@ -1,0 +1,1343 @@
+{
+  "name": "Smart Factory Fault Detection and Maintenance Agent",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "machine-alert",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "798e995f-63cd-47cf-8009-4f230f28062c",
+      "name": "Machine Alert Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2.3,
+      "position": [
+        0,
+        0
+      ],
+      "webhookId": "9db413de-2c85-4be3-b85d-90cc64331e24"
+    },
+    {
+      "parameters": {
+        "jsCode": "const body = $input.first().json.body || {};\nconst errors = [];\nconst id = String(body.machine_id || '').trim().toUpperCase();\nconst temp = Number(body.temperature_c);\nconst vib = Number(body.vibration_mm_s);\nif (!/^[A-Z]{2,5}-[0-9]{2,5}$/.test(id)) errors.push('machine_id must look like CNC-101');\nif (body.temperature_c === undefined || body.temperature_c === null || body.temperature_c === '' || !Number.isFinite(temp) || temp < -20 || temp > 400) errors.push('temperature_c missing or outside the plausible range -20..400 C');\nif (body.vibration_mm_s === undefined || body.vibration_mm_s === null || body.vibration_mm_s === '' || !Number.isFinite(vib) || vib < 0 || vib > 100) errors.push('vibration_mm_s missing or outside the plausible range 0..100 mm/s');\nconst prevRaw = body.previous_temperature_c;\nconst prev = (prevRaw === undefined || prevRaw === null || prevRaw === '') ? null : Number(prevRaw);\nconst rising = prev !== null && Number.isFinite(prev) && Number.isFinite(temp) && (temp - prev) >= 5;\nreturn [{ json: {\n  valid: errors.length === 0,\n  errors,\n  alert: {\n    machine_id: id,\n    temperature_c: temp,\n    vibration_mm_s: vib,\n    previous_temperature_c: prev,\n    temperature_rising: rising,\n    critical_equipment: body.critical_equipment === true || body.critical_equipment === 'true',\n    received_at: new Date().toISOString(),\n  },\n} }];"
+      },
+      "id": "9b00f087-9441-4da4-8254-e2683f541dc2",
+      "name": "Validate Alert",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        272,
+        128
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "combinator": "and",
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "leftValue": "={{ $json.valid }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "d07db73e-23bf-41f3-81a3-1e453dc6dd57",
+      "name": "Alert Valid?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.4,
+      "position": [
+        496,
+        128
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ status: \"accepted\", machine_id: $json.alert.machine_id, message: \"Alert validated. Diagnosis and maintenance planning is running.\" }) }}",
+        "options": {
+          "responseCode": 202
+        }
+      },
+      "id": "ded5d39c-389a-4197-8525-4c575a9c9507",
+      "name": "Respond Accepted",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.5,
+      "position": [
+        1680,
+        256
+      ]
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "ls1",
+              "name": "attempt",
+              "type": "number",
+              "value": "={{ ($json.attempt ?? 0) + 1 }}"
+            },
+            {
+              "id": "ls2",
+              "name": "critic_feedback",
+              "type": "string",
+              "value": "={{ $json.feedback ?? \"\" }}"
+            },
+            {
+              "id": "ls3",
+              "name": "previous_plan",
+              "type": "string",
+              "value": "={{ $json.plan_json ?? \"\" }}"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "94238378-c3f3-4e1c-ba7d-3c3397798341",
+      "name": "Loop State",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.5,
+      "position": [
+        1904,
+        256
+      ]
+    },
+    {
+      "parameters": {
+        "promptType": "define",
+        "text": "=Machine alert:\n{{ JSON.stringify($('Validate Alert').first().json.alert) }}\n\nPlanning attempt: {{ $json.attempt }} of 3\nCritic feedback from the previous attempt (empty on the first attempt): {{ $json.critic_feedback }}\nPrevious rejected plan (empty on the first attempt): {{ $json.previous_plan }}\n\nAnalyze the readings, check this machine's history and the spare parts inventory with your tools, and produce the diagnosis and maintenance plan.",
+        "hasOutputParser": true,
+        "options": {
+          "systemMessage": "You are a maintenance planning agent for a smart factory. Work in a ReAct style: reason about the sensor readings, then call your tools, then conclude.\nTools: machine_history (past failures and maintenance for a machine ID) and spare_parts_inventory (all parts with quantity and lead time).\nRules:\n- Always call machine_history for the machine, and spare_parts_inventory before naming a required part.\n- If the readings contradict the history or look physically implausible, set sensor_data_suspect to true and make the first plan step a manual sensor verification rather than a shutdown.\n- If temperature_rising is true, treat it as an emergency: consider a controlled shutdown and set temperature_trend_concern to true.\n- If the required spare part has quantity 0, set spare_part_available to false and put a workaround or ordering plan (with lead time) in the contingency field.\n- risk_level is one of low, medium, high, critical. Set requires_shutdown or major_repair to true when appropriate.\n- If critic feedback is present, fix every issue it lists and do not repeat the rejected plan.",
+          "maxIterations": 8
+        }
+      },
+      "id": "822c0596-1f84-456a-aa94-0647211833a6",
+      "name": "Planner Agent",
+      "type": "@n8n/n8n-nodes-langchain.agent",
+      "typeVersion": 3.1,
+      "position": [
+        2256,
+        128
+      ]
+    },
+    {
+      "parameters": {
+        "model": {
+          "__rl": true,
+          "mode": "list",
+          "value": "gpt-6.2-sol",
+          "cachedResultName": "GPT-6.2 Sol"
+        },
+        "builtInTools": {},
+        "options": {}
+      },
+      "id": "fb867c81-5254-4267-a237-ec7b10b2c5c8",
+      "name": "Planner Model",
+      "type": "@n8n/n8n-nodes-langchain.lmChatOpenAi",
+      "typeVersion": 1.3,
+      "position": [
+        2128,
+        352
+      ],
+      "credentials": {
+        "openAiApi": {
+          "id": null,
+          "name": "Gateway credits",
+          "__aiGatewayManaged": true
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "get",
+        "dataTableId": {
+          "__rl": true,
+          "mode": "id",
+          "value": "El3cgaSNwSmN2KQc",
+          "cachedResultName": "machine_history"
+        },
+        "matchType": "allConditions",
+        "filters": {
+          "conditions": [
+            {
+              "keyName": "machine_id",
+              "keyValue": "={{ /*n8n-auto-generated-fromAI-override*/ $fromAI('machine_id', 'Machine ID to look up past failures and maintenance for') }}"
+            }
+          ]
+        },
+        "limit": 5,
+        "orderBy": true
+      },
+      "id": "eaeb7804-0b08-410b-a3ac-aa9883ee409b",
+      "name": "machine_history",
+      "type": "n8n-nodes-base.dataTableTool",
+      "typeVersion": 1.1,
+      "position": [
+        2256,
+        352
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "get",
+        "dataTableId": {
+          "__rl": true,
+          "mode": "id",
+          "value": "ryJSBGmH7BTapaLP",
+          "cachedResultName": "spare_parts"
+        },
+        "returnAll": true
+      },
+      "id": "3dbf2ea5-0be3-4dc9-a185-bba70cc3082b",
+      "name": "spare_parts_inventory",
+      "type": "n8n-nodes-base.dataTableTool",
+      "typeVersion": 1.1,
+      "position": [
+        2384,
+        352
+      ]
+    },
+    {
+      "parameters": {
+        "jsonSchemaExample": "{\"diagnosis\":\"Likely bearing wear\",\"possible_causes\":[\"bearing wear\",\"coolant flow loss\"],\"sensor_data_suspect\":false,\"temperature_trend_concern\":false,\"maintenance_plan\":\"Step by step plan\",\"requires_shutdown\":false,\"major_repair\":false,\"spare_part_needed\":\"bearing\",\"spare_part_available\":true,\"risk_level\":\"medium\",\"confidence\":0.7,\"contingency\":\"What to do if the part is unavailable or temperature keeps rising\"}"
+      },
+      "id": "c6d5d2d4-fd38-47a8-aa99-4d0b914563b9",
+      "name": "Plan Parser",
+      "type": "@n8n/n8n-nodes-langchain.outputParserStructured",
+      "typeVersion": 1.3,
+      "position": [
+        2512,
+        352
+      ]
+    },
+    {
+      "parameters": {
+        "promptType": "define",
+        "text": "=Machine alert:\n{{ JSON.stringify($('Validate Alert').first().json.alert) }}\n\nProposed diagnosis and maintenance plan:\n{{ JSON.stringify($('Planner Agent').first().json.output) }}",
+        "hasOutputParser": true,
+        "messages": {
+          "messageValues": [
+            {
+              "message": "You are an independent safety and reliability reviewer for factory maintenance plans. Check: (1) does the diagnosis fit the sensor readings, (2) is the plan safe for workers and equipment, (3) is a shutdown or major repair justified and not skipped when needed, (4) is the spare part situation handled (an unavailable part needs a workaround), (5) a rising temperature is handled urgently, (6) suspect sensor data is verified before drastic action. Set approved to false if anything is unreasonable or unsafe, and give concrete, actionable feedback."
+            }
+          ]
+        },
+        "batching": {}
+      },
+      "id": "cca9b69e-e981-4e53-b354-1af4b8055b96",
+      "name": "Critic Review",
+      "type": "@n8n/n8n-nodes-langchain.chainLlm",
+      "typeVersion": 1.9,
+      "position": [
+        2720,
+        128
+      ]
+    },
+    {
+      "parameters": {
+        "model": {
+          "__rl": true,
+          "mode": "list",
+          "value": "gpt-6.2-sol",
+          "cachedResultName": "GPT-6.2 Sol"
+        },
+        "builtInTools": {},
+        "options": {}
+      },
+      "id": "31054b78-7d50-4437-8a19-003d4793ba9a",
+      "name": "Critic Model",
+      "type": "@n8n/n8n-nodes-langchain.lmChatOpenAi",
+      "typeVersion": 1.3,
+      "position": [
+        2736,
+        352
+      ],
+      "credentials": {
+        "openAiApi": {
+          "id": null,
+          "name": "Gateway credits",
+          "__aiGatewayManaged": true
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsonSchemaExample": "{\"approved\":true,\"severity\":\"low\",\"safety_issues\":[\"issue\"],\"feedback\":\"Specific corrections required, or empty if approved\"}"
+      },
+      "id": "4d2c0165-be9d-43e0-bc0d-ce972837dfbf",
+      "name": "Critic Parser",
+      "type": "@n8n/n8n-nodes-langchain.outputParserStructured",
+      "typeVersion": 1.3,
+      "position": [
+        2864,
+        352
+      ]
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "rr1",
+              "name": "approved",
+              "type": "boolean",
+              "value": "={{ $json.output.approved }}"
+            },
+            {
+              "id": "rr2",
+              "name": "feedback",
+              "type": "string",
+              "value": "={{ $json.output.feedback }}"
+            },
+            {
+              "id": "rr3",
+              "name": "severity",
+              "type": "string",
+              "value": "={{ $json.output.severity }}"
+            },
+            {
+              "id": "rr4",
+              "name": "attempt",
+              "type": "number",
+              "value": "={{ $(\"Loop State\").first().json.attempt }}"
+            },
+            {
+              "id": "rr5",
+              "name": "plan",
+              "type": "object",
+              "value": "={{ $(\"Planner Agent\").first().json.output }}"
+            },
+            {
+              "id": "rr6",
+              "name": "plan_json",
+              "type": "string",
+              "value": "={{ JSON.stringify($(\"Planner Agent\").first().json.output) }}"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "b8b2a4c9-5e7a-465b-99ef-90896404d8c4",
+      "name": "Review Result",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.5,
+      "position": [
+        3072,
+        128
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "combinator": "and",
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "leftValue": "={{ $json.approved }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "693c645a-8026-4da2-b22a-c832d1b3293c",
+      "name": "Critic Approved?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.4,
+      "position": [
+        3296,
+        128
+      ]
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "ar1",
+              "name": "escalated",
+              "type": "boolean",
+              "value": "={{ !$json.approved }}"
+            },
+            {
+              "id": "ar2",
+              "name": "needs_approval",
+              "type": "boolean",
+              "value": "={{ !$json.approved || $json.plan.major_repair === true || ($json.plan.requires_shutdown === true && $(\"Validate Alert\").first().json.alert.critical_equipment === true) || [\"high\", \"critical\"].includes($json.plan.risk_level) || $(\"Validate Alert\").first().json.alert.temperature_rising === true }}"
+            },
+            {
+              "id": "ar3",
+              "name": "approval_reason",
+              "type": "string",
+              "value": "={{ !$json.approved ? \"Critic rejected the plan \" + $json.attempt + \" times - stopping retries and escalating to a human\" : \"High-risk action (risk: \" + $json.plan.risk_level + \", shutdown: \" + $json.plan.requires_shutdown + \", major repair: \" + $json.plan.major_repair + \")\" }}"
+            }
+          ]
+        },
+        "includeOtherFields": true,
+        "options": {}
+      },
+      "id": "50df3b6c-0bf4-416e-92e4-962a87d776ac",
+      "name": "Assess Risk",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.5,
+      "position": [
+        3744,
+        256
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "combinator": "and",
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "leftValue": "={{ $json.needs_approval }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "efaf754e-88f8-43c6-8bd1-aa9abc23b015",
+      "name": "Needs Human Approval?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.4,
+      "position": [
+        3216,
+        320
+      ]
+    },
+    {
+      "parameters": {
+        "dataTableId": {
+          "__rl": true,
+          "mode": "id",
+          "value": "RdiTxfjD3ra45KpQ",
+          "cachedResultName": "pending_approvals"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "machine_id": "={{ $(\"Validate Alert\").first().json.alert.machine_id }}",
+            "summary": "={{ \"Risk \" + $json.plan.risk_level + \". \" + $json.approval_reason + \" | Diagnosis: \" + $json.plan.diagnosis + \" | Plan: \" + $json.plan.maintenance_plan + \" | Contingency: \" + $json.plan.contingency }}",
+            "approval_url": "={{ $execution.resumeFormUrl }}",
+            "requested_at": "={{ $now.toISO() }}"
+          },
+          "schema": [
+            {
+              "id": "machine_id",
+              "displayName": "machine_id",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "summary",
+              "displayName": "summary",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "approval_url",
+              "displayName": "approval_url",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "requested_at",
+              "displayName": "requested_at",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "57342d24-07fe-411b-b046-fe3b48df1bf6",
+      "name": "Log Pending Approval",
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        2432,
+        224
+      ]
+    },
+    {
+      "parameters": {
+        "resume": "form",
+        "formTitle": "Maintenance approval required",
+        "formDescription": "={{ \"Machine \" + $(\"Validate Alert\").first().json.alert.machine_id + \" - \" + $(\"Validate Alert\").first().json.alert.temperature_c + \" C, vibration \" + $(\"Validate Alert\").first().json.alert.vibration_mm_s + \" mm/s. Risk: \" + $(\"Assess Risk\").first().json.plan.risk_level + \". Reason: \" + $(\"Assess Risk\").first().json.approval_reason + \". Plan: \" + $(\"Assess Risk\").first().json.plan.maintenance_plan }}",
+        "formFields": {
+          "values": [
+            {
+              "fieldLabel": "Decision",
+              "fieldType": "dropdown",
+              "fieldOptions": {
+                "values": [
+                  {
+                    "option": "Approve"
+                  },
+                  {
+                    "option": "Decline"
+                  }
+                ]
+              },
+              "requiredField": true
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "add7ef80-971e-47a9-aae8-d2389205c10d",
+      "name": "Ask Maintenance Manager",
+      "type": "n8n-nodes-base.wait",
+      "typeVersion": 1.1,
+      "position": [
+        3440,
+        224
+      ],
+      "webhookId": "3e9be39e-dd9d-4792-a11b-c3e701e21968"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "combinator": "and",
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "leftValue": "={{ $json.Decision }}",
+              "rightValue": "Approve",
+              "operator": {
+                "type": "string",
+                "operation": "equals"
+              }
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "e50523e2-aeed-4ac7-b440-92533ffd3639",
+      "name": "Manager Approved?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.4,
+      "position": [
+        3664,
+        224
+      ]
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "l1",
+              "name": "final_decision",
+              "type": "string",
+              "value": "APPROVED_BY_MANAGER"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "6811813f-2cb9-4898-9f00-91fb2c496f2a",
+      "name": "Label Manager Approved",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.5,
+      "position": [
+        3888,
+        128
+      ]
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "b1",
+              "name": "machine_id",
+              "type": "string",
+              "value": "={{ $(\"Validate Alert\").first().json.alert.machine_id }}"
+            },
+            {
+              "id": "b2",
+              "name": "event_time",
+              "type": "string",
+              "value": "={{ $(\"Validate Alert\").first().json.alert.received_at }}"
+            },
+            {
+              "id": "b3",
+              "name": "temperature_c",
+              "type": "number",
+              "value": "={{ $(\"Validate Alert\").first().json.alert.temperature_c }}"
+            },
+            {
+              "id": "b4",
+              "name": "vibration_mm_s",
+              "type": "number",
+              "value": "={{ $(\"Validate Alert\").first().json.alert.vibration_mm_s }}"
+            },
+            {
+              "id": "b5",
+              "name": "diagnosis",
+              "type": "string",
+              "value": "={{ $(\"Assess Risk\").first().json.plan.diagnosis }}"
+            },
+            {
+              "id": "b6",
+              "name": "maintenance_plan",
+              "type": "string",
+              "value": "={{ $(\"Assess Risk\").first().json.plan.maintenance_plan }}"
+            },
+            {
+              "id": "b7",
+              "name": "risk_level",
+              "type": "string",
+              "value": "={{ $(\"Assess Risk\").first().json.plan.risk_level }}"
+            },
+            {
+              "id": "b8",
+              "name": "final_decision",
+              "type": "string",
+              "value": "={{ $json.final_decision }}"
+            },
+            {
+              "id": "b9",
+              "name": "attempts",
+              "type": "number",
+              "value": "={{ $(\"Assess Risk\").first().json.attempt }}"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "5a6e762b-41b4-4feb-98b7-32a6e82ec2ef",
+      "name": "Build Memory Record",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.5,
+      "position": [
+        4112,
+        320
+      ]
+    },
+    {
+      "parameters": {
+        "dataTableId": {
+          "__rl": true,
+          "mode": "id",
+          "value": "El3cgaSNwSmN2KQc",
+          "cachedResultName": "machine_history"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "machine_id": "={{ $json.machine_id }}",
+            "event_time": "={{ $json.event_time }}",
+            "temperature_c": "={{ $json.temperature_c }}",
+            "vibration_mm_s": "={{ $json.vibration_mm_s }}",
+            "diagnosis": "={{ $json.diagnosis }}",
+            "maintenance_plan": "={{ $json.maintenance_plan }}",
+            "risk_level": "={{ $json.risk_level }}",
+            "final_decision": "={{ $json.final_decision }}",
+            "attempts": "={{ $json.attempts }}"
+          },
+          "schema": [
+            {
+              "id": "machine_id",
+              "displayName": "machine_id",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "event_time",
+              "displayName": "event_time",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "temperature_c",
+              "displayName": "temperature_c",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "number",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "vibration_mm_s",
+              "displayName": "vibration_mm_s",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "number",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "diagnosis",
+              "displayName": "diagnosis",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "maintenance_plan",
+              "displayName": "maintenance_plan",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "risk_level",
+              "displayName": "risk_level",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "final_decision",
+              "displayName": "final_decision",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "attempts",
+              "displayName": "attempts",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "number",
+              "canBeUsedToMatch": true
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "03dca154-3f58-459d-8fd1-a4807a1acc72",
+      "name": "Save to Memory",
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        3744,
+        128
+      ]
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "f1",
+              "name": "machine_id",
+              "type": "string",
+              "value": "={{ $(\"Build Memory Record\").first().json.machine_id }}"
+            },
+            {
+              "id": "f2",
+              "name": "final_decision",
+              "type": "string",
+              "value": "={{ $(\"Build Memory Record\").first().json.final_decision }}"
+            },
+            {
+              "id": "f3",
+              "name": "diagnosis",
+              "type": "string",
+              "value": "={{ $(\"Build Memory Record\").first().json.diagnosis }}"
+            },
+            {
+              "id": "f4",
+              "name": "maintenance_plan",
+              "type": "string",
+              "value": "={{ $(\"Build Memory Record\").first().json.maintenance_plan }}"
+            },
+            {
+              "id": "f5",
+              "name": "risk_level",
+              "type": "string",
+              "value": "={{ $(\"Build Memory Record\").first().json.risk_level }}"
+            },
+            {
+              "id": "f6",
+              "name": "planning_attempts",
+              "type": "number",
+              "value": "={{ $(\"Build Memory Record\").first().json.attempts }}"
+            },
+            {
+              "id": "f7",
+              "name": "escalated_to_human",
+              "type": "boolean",
+              "value": "={{ $(\"Assess Risk\").first().json.escalated }}"
+            },
+            {
+              "id": "f8",
+              "name": "contingency",
+              "type": "string",
+              "value": "={{ $(\"Assess Risk\").first().json.plan.contingency }}"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "5541eec5-e10b-4f28-8fc1-e830e051c0bc",
+      "name": "Final Maintenance Decision",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.5,
+      "position": [
+        3968,
+        128
+      ]
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "l2",
+              "name": "final_decision",
+              "type": "string",
+              "value": "DECLINED_BY_MANAGER_NO_ACTION"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "31ade928-2784-48b7-99de-65836ef60899",
+      "name": "Label Manager Declined",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.5,
+      "position": [
+        3888,
+        320
+      ]
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "l3",
+              "name": "final_decision",
+              "type": "string",
+              "value": "AUTO_APPROVED_LOW_RISK"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "63d9de67-0651-45b1-8923-9da3163fff34",
+      "name": "Label Auto Approved",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.5,
+      "position": [
+        3888,
+        512
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "combinator": "and",
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "leftValue": "={{ $json.attempt }}",
+              "rightValue": 3,
+              "operator": {
+                "type": "number",
+                "operation": "lt"
+              }
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "b70feffe-eb46-457b-bf05-23d2c59a7129",
+      "name": "Retries Left?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.4,
+      "position": [
+        3520,
+        336
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ status: \"rejected\", reason: \"Guardrail failed: invalid machine ID or sensor readings\", errors: $json.errors }) }}",
+        "options": {
+          "responseCode": 422
+        }
+      },
+      "id": "9f8774ee-ab81-4c34-823d-89492e30b784",
+      "name": "Respond Rejected",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.5,
+      "position": [
+        720,
+        576
+      ]
+    }
+  ],
+  "pinData": {},
+  "connections": {
+    "Machine Alert Webhook": {
+      "main": [
+        [
+          {
+            "node": "Validate Alert",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Validate Alert": {
+      "main": [
+        [
+          {
+            "node": "Alert Valid?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Alert Valid?": {
+      "main": [
+        [
+          {
+            "node": "Respond Accepted",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Respond Rejected",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Respond Accepted": {
+      "main": [
+        [
+          {
+            "node": "Loop State",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Loop State": {
+      "main": [
+        [
+          {
+            "node": "Planner Agent",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Planner Agent": {
+      "main": [
+        [
+          {
+            "node": "Critic Review",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Planner Model": {
+      "ai_languageModel": [
+        [
+          {
+            "node": "Planner Agent",
+            "type": "ai_languageModel",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "machine_history": {
+      "ai_tool": [
+        [
+          {
+            "node": "Planner Agent",
+            "type": "ai_tool",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "spare_parts_inventory": {
+      "ai_tool": [
+        [
+          {
+            "node": "Planner Agent",
+            "type": "ai_tool",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Plan Parser": {
+      "ai_outputParser": [
+        [
+          {
+            "node": "Planner Agent",
+            "type": "ai_outputParser",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Critic Review": {
+      "main": [
+        [
+          {
+            "node": "Review Result",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Critic Model": {
+      "ai_languageModel": [
+        [
+          {
+            "node": "Critic Review",
+            "type": "ai_languageModel",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Critic Parser": {
+      "ai_outputParser": [
+        [
+          {
+            "node": "Critic Review",
+            "type": "ai_outputParser",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Review Result": {
+      "main": [
+        [
+          {
+            "node": "Critic Approved?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Critic Approved?": {
+      "main": [
+        [
+          {
+            "node": "Assess Risk",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Retries Left?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Assess Risk": {
+      "main": [
+        [
+          {
+            "node": "Needs Human Approval?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Needs Human Approval?": {
+      "main": [
+        [
+          {
+            "node": "Log Pending Approval",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Label Auto Approved",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Log Pending Approval": {
+      "main": [
+        [
+          {
+            "node": "Ask Maintenance Manager",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Ask Maintenance Manager": {
+      "main": [
+        [
+          {
+            "node": "Manager Approved?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Manager Approved?": {
+      "main": [
+        [
+          {
+            "node": "Label Manager Approved",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Label Manager Declined",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Label Manager Approved": {
+      "main": [
+        [
+          {
+            "node": "Build Memory Record",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build Memory Record": {
+      "main": [
+        [
+          {
+            "node": "Save to Memory",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Save to Memory": {
+      "main": [
+        [
+          {
+            "node": "Final Maintenance Decision",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Label Manager Declined": {
+      "main": [
+        [
+          {
+            "node": "Build Memory Record",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Label Auto Approved": {
+      "main": [
+        [
+          {
+            "node": "Build Memory Record",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Retries Left?": {
+      "main": [
+        [
+          {
+            "node": "Loop State",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Assess Risk",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "binaryMode": "separate",
+    "availableInMCP": true
+  },
+  "versionId": "f786d523-ee2d-408d-bc4a-45115e6c119b",
+  "meta": {
+    "instanceId": "5af80e1d7041751de1b44dd4c1397f6af7f870bb533414ed1fbf2cfc7b6bd5e9"
+  },
+  "nodeGroups": [
+    {
+      "id": "6711a46d-a12d-4a16-b4f0-043b1f884e07",
+      "name": "Validate sensor alert",
+      "nodeIds": [
+        "9b00f087-9441-4da4-8254-e2683f541dc2",
+        "d07db73e-23bf-41f3-81a3-1e453dc6dd57"
+      ],
+      "description": "Guardrail on the webhook alert: checks machine ID and sensor ranges, then routes bad data to rejection"
+    },
+    {
+      "id": "6be2f2eb-d9e8-43db-970c-d4dcc60226e4",
+      "name": "Diagnose and review plan",
+      "nodeIds": [
+        "ded5d39c-389a-4197-8525-4c575a9c9507",
+        "94238378-c3f3-4e1c-ba7d-3c3397798341",
+        "822c0596-1f84-456a-aa94-0647211833a6",
+        "fb867c81-5254-4267-a237-ec7b10b2c5c8",
+        "eaeb7804-0b08-410b-a3ac-aa9883ee409b",
+        "3dbf2ea5-0be3-4dc9-a185-bba70cc3082b",
+        "c6d5d2d4-fd38-47a8-aa99-4d0b914563b9",
+        "cca9b69e-e981-4e53-b354-1af4b8055b96",
+        "31054b78-7d50-4437-8a19-003d4793ba9a",
+        "4d2c0165-be9d-43e0-bc0d-ce972837dfbf",
+        "b8b2a4c9-5e7a-465b-99ef-90896404d8c4",
+        "693c645a-8026-4da2-b22a-c832d1b3293c",
+        "b70feffe-eb46-457b-bf05-23d2c59a7129",
+        "50df3b6c-0bf4-416e-92e4-962a87d776ac"
+      ],
+      "description": "Agent diagnoses using history and spare parts, critic checks it; retries up to 3 attempts, then escalates"
+    },
+    {
+      "id": "400a6ebc-cd1c-4819-88b1-8d3bf8505409",
+      "name": "Approve and record decision",
+      "nodeIds": [
+        "efaf754e-88f8-43c6-8bd1-aa9abc23b015",
+        "57342d24-07fe-411b-b046-fe3b48df1bf6",
+        "add7ef80-971e-47a9-aae8-d2389205c10d",
+        "e50523e2-aeed-4ac7-b440-92533ffd3639",
+        "6811813f-2cb9-4898-9f00-91fb2c496f2a",
+        "31ade928-2784-48b7-99de-65836ef60899",
+        "63d9de67-0651-45b1-8923-9da3163fff34",
+        "5a6e762b-41b4-4feb-98b7-32a6e82ec2ef"
+      ],
+      "description": "High-risk plans wait for manager approval; low-risk ones auto-approve. Builds the record for memory"
+    },
+    {
+      "id": "d9d7272d-f8e1-4e83-a28b-5ad7f0375ff5",
+      "name": "Remember and report",
+      "nodeIds": [
+        "03dca154-3f58-459d-8fd1-a4807a1acc72",
+        "5541eec5-e10b-4f28-8fc1-e830e051c0bc"
+      ],
+      "description": "Stores the event in machine history memory and outputs the final maintenance decision"
+    }
+  ],
+  "id": "AZ3pSAmcDzevdQor",
+  "tags": []
+}
