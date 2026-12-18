@@ -1,0 +1,191 @@
+{
+  "name": "Rocket Multi-Agent AI Monitoring System",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "rocket-telemetry",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "node-webhook",
+      "name": "Rocket Sensor Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        200,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const d = $json.body ?? $json;\nconst limits = {\n  temperature: { min: 0, max: 120 },\n  pressure: { min: 20, max: 150 },\n  vibration: { min: 0, max: 8 },\n  fuel_level: { min: 0, max: 100 },\n  altitude: { min: 0, max: 200000 }\n};\n\nconst reasons = [];\nfor (const [key, limit] of Object.entries(limits)) {\n  const value = Number(d[key]);\n  if (d[key] === undefined || d[key] === null || !Number.isFinite(value)) {\n    reasons.push(`${key}: missing or invalid reading`);\n  } else if (value < limit.min || value > limit.max) {\n    reasons.push(`${key}: reading ${value} outside configured range ${limit.min}-${limit.max}`);\n  }\n}\n\nconst anomaly = reasons.length > 0;\nreturn [{\n  json: {\n    mission_id: d.mission_id ?? 'DEMO-MISSION-001',\n    timestamp: d.timestamp ?? new Date().toISOString(),\n    telemetry: d,\n    anomaly,\n    anomaly_reasons: reasons,\n    status: anomaly ? 'ANOMALY_DETECTED' : 'NORMAL',\n    requires_agent_analysis: anomaly,\n    safety_notice: 'Demonstration thresholds only. Not validated flight limits.'\n  }\n}];"
+      },
+      "id": "node-monitor",
+      "name": "Sensor Monitoring Agent",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        450,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "anomaly-condition",
+              "leftValue": "={{ $json.anomaly }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "node-if",
+      "name": "Anomaly Detected?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        700,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://YOUR-LANGGRAPH-DEPLOYMENT-URL/runs/wait",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            },
+            {
+              "name": "x-api-key",
+              "value": "YOUR_LANGGRAPH_API_KEY"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ { assistant_id: 'rocket-mission-orchestrator', input: { mission_id: $json.mission_id, timestamp: $json.timestamp, telemetry: $json.telemetry, anomaly_reasons: $json.anomaly_reasons, task: 'Analyse the sensor anomaly using specialized agents. Evaluate possible faults, mission condition and satellite deployment readiness. Return risk level, evidence, recommendations and human review requirements. Do not issue flight commands or authorize separation.' } } }}",
+        "options": {
+          "timeout": 30000
+        }
+      },
+      "id": "node-langgraph",
+      "name": "LangGraph Multi-Agent Analysis",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        950,
+        200
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ { mission_id: $('Sensor Monitoring Agent').first().json.mission_id, status: 'ANALYSIS_COMPLETED', telemetry_status: 'ANOMALY_DETECTED', anomaly_reasons: $('Sensor Monitoring Agent').first().json.anomaly_reasons, agent_analysis: $json, human_review_required: true, automated_separation_authorization: false } }}",
+        "options": {
+          "responseCode": 200
+        }
+      },
+      "id": "node-alert-response",
+      "name": "Return AI Mission Analysis",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.4,
+      "position": [
+        1200,
+        200
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ { mission_id: $json.mission_id, timestamp: $json.timestamp, status: 'NORMAL', telemetry: $json.telemetry, anomaly_detected: false, message: 'No configured threshold violations detected.', human_review_required: false, automated_separation_authorization: false } }}",
+        "options": {
+          "responseCode": 200
+        }
+      },
+      "id": "node-normal-response",
+      "name": "Return Normal Status",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.4,
+      "position": [
+        950,
+        450
+      ]
+    }
+  ],
+  "connections": {
+    "Rocket Sensor Webhook": {
+      "main": [
+        [
+          {
+            "node": "Sensor Monitoring Agent",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Sensor Monitoring Agent": {
+      "main": [
+        [
+          {
+            "node": "Anomaly Detected?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Anomaly Detected?": {
+      "main": [
+        [
+          {
+            "node": "LangGraph Multi-Agent Analysis",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Return Normal Status",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "LangGraph Multi-Agent Analysis": {
+      "main": [
+        [
+          {
+            "node": "Return AI Mission Analysis",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1"
+  }
+}
